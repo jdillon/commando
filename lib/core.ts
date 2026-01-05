@@ -15,12 +15,12 @@
  */
 
 import { Command } from 'commander';
+import { pathToFileURL } from 'url';
 import { StateManager } from './state';
 import { die, ExitNotification } from './helpers';
 import { getLoggerConfig, createLogger } from './logging';
-import { rewriteModulePath, symlinkCommandoDir } from './module-symlink';
 import { resolveModule } from './module-resolver';
-import { autoInstallDependencies, RESTART_EXIT_CODE } from './auto-install';
+import { ensureProjectDeps } from './project-deps';
 import * as builtins from './builtins';
 import type { Logger } from './logging';
 import type {
@@ -29,6 +29,11 @@ import type {
   CommandoModuleMetadata,
   CommandoContext,
 } from './types';
+
+// Keep for backward compatibility during transition
+// TODO: Remove after confirming new approach works
+import { rewriteModulePath, symlinkCommandoDir } from './module-symlink';
+import { autoInstallDependencies, RESTART_EXIT_CODE } from './auto-install';
 
 const log = createLogger('core');
 
@@ -159,20 +164,9 @@ export async function loadModule(
 
   log.debug({ durationMs: resolveDuration, fullPath }, 'Module path resolved');
 
-  // Rewrite path to go through symlink in node_modules
-  // This ensures user commands import commando from the correct instance
-  // Requires bun --preserve-symlinks
-  const symlinkStart = Date.now();
-  const symlinkPath = await rewriteModulePath(fullPath, commandoDir);
-  const symlinkDuration = Date.now() - symlinkStart;
-
-  log.debug({
-    durationMs: symlinkDuration,
-    original: fullPath,
-    symlinked: symlinkPath
-  }, 'Path rewritten through symlink');
-
-  const url = import.meta.resolve(symlinkPath, import.meta.url);
+  // Convert to file:// URL for dynamic import
+  // With per-project node_modules, Bun resolves dependencies relative to the file
+  const url = pathToFileURL(fullPath).href;
   log.debug({ url }, 'Import URL computed');
 
   const importStart = Date.now();
@@ -307,36 +301,17 @@ export class Commando {
       commandoDir: this.config.commandoDir
     }, 'Project context available');
 
-    // 3. Setup symlink for .commando directory
-    log.debug('Phase 2: Setting up .commando symlink');
-    const symlinkStart = Date.now();
-    await symlinkCommandoDir(this.config.commandoDir);
-    const symlinkDuration = Date.now() - symlinkStart;
-
-    log.debug({ durationMs: symlinkDuration }, 'Symlink setup complete');
-
-    // 4. Auto-install dependencies if needed
-    if (this.config.dependencies && this.config.dependencies.length > 0) {
-      log.debug({ count: this.config.dependencies.length }, 'Phase 3: Checking dependencies');
-      const depsStart = Date.now();
-
-      const needsRestart = await autoInstallDependencies(
-        this.config,
-        this.config.commandoDir,
-        this.config.isRestarted,
-      );
-
-      const depsDuration = Date.now() - depsStart;
-      log.debug({ durationMs: depsDuration, needsRestart }, 'Dependency check complete');
-
-      if (needsRestart) {
-        log.debug('Dependencies installed, requesting restart');
-        // Signal restart via ExitNotification
-        throw new ExitNotification(RESTART_EXIT_CODE);
-      }
-    } else {
-      log.debug('No dependencies declared, skipping');
-    }
+    // 3. Ensure per-project dependencies (replaces symlink hack)
+    log.debug('Phase 2: Setting up per-project dependencies');
+    const depsStart = Date.now();
+    
+    await ensureProjectDeps(
+      this.config.commandoDir,
+      this.config.dependencies,
+    );
+    
+    const depsDuration = Date.now() - depsStart;
+    log.debug({ durationMs: depsDuration }, 'Project dependencies ready');
 
     // 5. Load user modules
     if (this.config.modules && this.config.modules.length > 0) {
